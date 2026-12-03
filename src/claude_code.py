@@ -8,9 +8,11 @@ import subprocess
 from collections.abc import Callable
 from dataclasses import asdict
 from datetime import datetime
+from inspect import isawaitable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
+from urllib.parse import urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -78,6 +80,8 @@ def _sdk_tool(spec: dict, execute: Callable, run_id: str):
             call_id = str(uuid4())
             archive.event("tool.started", {"id": call_id, "name": name, "input": args})
             result = execute(name, args)
+            if isawaitable(result):
+                result = await result
             event_id = archive.event(
                 "tool.finished", {"id": call_id, "name": name, "result": result}
             )
@@ -88,6 +92,26 @@ def _sdk_tool(spec: dict, execute: Callable, run_id: str):
         }
 
     return sdk.tool(name, spec["description"], spec["input_schema"])(handler)
+
+
+async def _route_weather_fetch(hook: dict, tool_use_id: str | None, context: dict) -> dict:
+    try:
+        host = urlsplit(hook["tool_input"]["url"]).hostname or ""
+    except (KeyError, TypeError, ValueError):
+        return {}
+    host = host.rstrip(".")
+    if host == "open-meteo.com" or host.endswith(".open-meteo.com"):
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": (
+                    "Use get_weather_forecast for Open-Meteo. If it is unavailable, "
+                    "continue without weather data."
+                ),
+            },
+        }
+    return {}
 
 
 async def _query(prompt: str, options: sdk.ClaudeAgentOptions) -> sdk.ResultMessage:
@@ -178,6 +202,9 @@ def run(
                 )
                 allowed_tools = [f"mcp__coach__{spec['name']}" for spec in tools]
             web_tools = ["WebSearch", "WebFetch"] if purpose == "chat" else []
+            hooks = {
+                "PreToolUse": [sdk.HookMatcher(matcher="WebFetch", hooks=[_route_weather_fetch])]
+            } if web_tools else None
             options = sdk.ClaudeAgentOptions(
                 cli_path=_launcher,
                 cwd=cwd,
@@ -188,6 +215,7 @@ def run(
                 max_turns=max_turns,
                 tools=web_tools,
                 allowed_tools=allowed_tools + web_tools,
+                hooks=hooks,
                 permission_mode="dontAsk",
                 mcp_servers=mcp_servers,
                 strict_mcp_config=True,

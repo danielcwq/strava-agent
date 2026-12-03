@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import claude_agent_sdk as sdk
+import httpx
 import pytest
 from pydantic import SecretStr, ValidationError
 
@@ -19,7 +20,7 @@ from src import (
     model_limits,
     training_config,
 )
-from src.clients import claude
+from src.clients import claude, weather
 from src.config import Settings, settings
 
 
@@ -307,12 +308,41 @@ def test_chat_uses_visible_history_and_persists_final_reply(subscription, monkey
         assert "private" not in prompt
         assert "coach" in options.mcp_servers
         assert "mcp__coach__update_race_goal" in options.allowed_tools
+        assert "mcp__coach__get_weather_forecast" in options.allowed_tools
         yield result()
 
     monkeypatch.setattr(sdk, "query", query)
     with archive.bind(run_id):
         assert conversation.handle_message("123", "New question") == "Done."
     assert archive.events(run_id)[-2]["payload"] == {"role": "assistant", "content": "Done."}
+
+
+def test_weather_deadline_returns_an_archived_tool_error(monkeypatch):
+    async def stalled_response(request):
+        assert str(request.url.copy_with(query=None)) == weather.FORECAST_URL
+        await asyncio.sleep(20)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(stalled_response))
+    monkeypatch.setattr(weather.httpx, "AsyncClient", lambda: client)
+    monkeypatch.setattr(weather, "FORECAST_TIMEOUT_SECONDS", 0.02)
+    run_id, _ = archive.enqueue("123", "chat", {"text": "Check training and the forecast"})
+    tool = claude_code._sdk_tool(weather.TOOL, conversation._execute_subscription_tool, run_id)
+    outcome = asyncio.run(tool.handler({"latitude": 43.65, "longitude": -79.38}))
+
+    assert outcome["isError"] is True
+    message = json.loads(outcome["content"][0]["text"])
+    assert message == {"error": "Weather lookup timed out. Continue without weather data."}
+    assert archive.events(run_id)[-1]["payload"]["result"] == message
+
+
+def test_open_meteo_fetch_is_routed_to_forecast_tool():
+    url = "https://api.open-meteo.com/v1/forecast"
+    denied = asyncio.run(claude_code._route_weather_fetch({"tool_input": {"url": url}}, None, {}))
+    assert denied["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "get_weather_forecast" in denied["hookSpecificOutput"]["permissionDecisionReason"]
+
+    other = {"tool_input": {"url": "https://example.com/training"}}
+    assert asyncio.run(claude_code._route_weather_fetch(other, None, {})) == {}
 
 
 def test_other_chat_cannot_use_subscription(subscription):

@@ -34,7 +34,7 @@ from src import (
     tool_context,
     training_config,
 )
-from src.clients import google_sheets, intervals_icu
+from src.clients import google_sheets, intervals_icu, weather
 from src.config import PROMPTS_DIR, settings
 from src.synthesis import _extract_laps, _is_quality_session, _parse_workout_date
 
@@ -557,17 +557,26 @@ def _summarize_history(material: str) -> str:
     return "".join(b.text for b in response.content if b.type == "text")
 
 
+def _execute_subscription_tool(name: str, args: dict) -> Any:
+    if name == weather.TOOL["name"]:
+        return weather.forecast(args)
+    return _execute_tool(name, args)
+
+
 def _handle_claude_code(run_id: str, user_text: str) -> str:
+    tools = [*TOOLS, weather.TOOL]
     with training_config.snapshot() as profile:
         system = _load_system_prompt() + (
             "\n\nThe input JSON contains prior dialogue and the current user message. "
             "Only the current message can authorize profile edits. Tool results that confirm "
             "a saved revision supersede the starting profile. To quote historical tool output, "
             "retrieve its archived source. Use the coaching tools from the coach MCP server. "
-            "WebSearch provides the web_search capability named in the coaching instructions."
+            "WebSearch provides the web_search capability named in the coaching instructions. "
+            "For forecast data use get_weather_forecast. If the forecast fails, continue the "
+            "coaching answer with the data already available and say weather was unavailable."
         )
         messages, summary_context = context_builder.build(
-            run_id, user_text, system, TOOLS, _summarize_history,
+            run_id, user_text, system, tools, _summarize_history,
             replay=context_builder.visible_exchange,
         )
         archive.event("profile.selected", {"revision": profile["revision"]})
@@ -582,8 +591,8 @@ def _handle_claude_code(run_id: str, user_text: str) -> str:
         ),
         max_tokens=settings.chat_max_tokens,
         max_turns=MAX_TOOL_ITERATIONS,
-        tools=TOOLS,
-        execute=_execute_tool,
+        tools=tools,
+        execute=_execute_subscription_tool,
     )
     reply = result.result.strip()
     archive.event("conversation.message", {"role": "assistant", "content": reply})
